@@ -1285,29 +1285,64 @@ def _parse_srt_cues(srt_content: str) -> List[Tuple[float, float, str]]:
     """
     把 SRT 文本解析成 (start_sec, end_sec, text) 三元组列表，按出现顺序。
 
-    容错：允许缺失序号行；文本可以跨多行；用空行分隔各条目（允许
-    \\r\\n / \\n 混用、允许多个连续空行）。
+    容错：
+      - 统一 \\r\\n / \\r → \\n，避免纯 \\r 或混用换行导致整文件无法分块。
+      - 允许缺失序号行；文本可跨多行。
+      - 用空行分隔条目；即使条目之间缺少空行，遇到「纯数字序号 + 时间轴」
+        或直接的时间轴行也会正确开始下一条，避免多行文本把后续条目吞掉。
     """
-    blocks = re.split(r"\r?\n\r?\n+", srt_content.strip())
+    text = (srt_content or "").replace("\r\n", "\n").replace("\r", "\n")
+    lines = text.split("\n")
     cues: List[Tuple[float, float, str]] = []
-    for block in blocks:
-        block = block.strip()
-        if not block:
+    i = 0
+    n = len(lines)
+
+    while i < n:
+        while i < n and not lines[i].strip():
+            i += 1
+        if i >= n:
+            break
+
+        if lines[i].strip().isdigit():
+            i += 1
+            if i >= n:
+                break
+
+        if "-->" not in lines[i]:
+            i += 1
             continue
-        block_lines = block.splitlines()
-        idx = 0
-        if idx < len(block_lines) and block_lines[idx].strip().isdigit():
-            idx += 1
-        if idx >= len(block_lines) or "-->" not in block_lines[idx]:
+
+        parts = [p.strip() for p in lines[i].split("-->")[:2]]
+        if len(parts) < 2:
+            i += 1
             continue
-        start_str, end_str = [p.strip() for p in block_lines[idx].split("-->")[:2]]
-        idx += 1
-        text = "\n".join(block_lines[idx:]).strip()
-        if not text:
+        start_str, end_str = parts
+        i += 1
+
+        text_lines: List[str] = []
+        while i < n:
+            raw = lines[i]
+            stripped = raw.strip()
+            if not stripped:
+                break
+            if stripped.isdigit():
+                j = i + 1
+                while j < n and not lines[j].strip():
+                    j += 1
+                if j < n and "-->" in lines[j]:
+                    break
+            if "-->" in raw and _SRT_TIME_RE.search(raw):
+                break
+            text_lines.append(raw)
+            i += 1
+
+        cue_text = "\n".join(text_lines).strip()
+        if not cue_text:
             continue
         start = _parse_srt_timestamp(start_str)
         end = _parse_srt_timestamp(end_str)
-        cues.append((start, end, text))
+        cues.append((start, end, cue_text))
+
     return cues
 
 

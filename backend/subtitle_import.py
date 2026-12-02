@@ -88,35 +88,70 @@ def parse_srt(content: str) -> List[SubtitleCue]:
     解析 SRT 字幕文本，返回按时间排序的 SubtitleCue 列表。
 
     容错处理：
+      - 统一把 \\r\\n / \\r 规范成 \\n，避免旧 Mac 换行或混用换行导致整文件
+        被当成一块、后续条目全部吞进第一条文本。
       - 允许缺失/非数字的序号行（部分工具导出的 SRT 省略序号）。
       - 允许毫秒用逗号或句点分隔（标准是逗号，但常见到句点变体）。
-      - 一条字幕的文本可能跨多行，直到下一个时间轴行或空行为止。
+      - 一条字幕的文本可跨多行：从时间轴行之后一直收集，直到空行、或
+        下一组「纯数字序号 + 时间轴行」出现为止。这样即使条目之间缺少
+        空行分隔，多行文本也不会把下一条的序号/时间戳吞进当前文本。
       - 结束时间早于或等于开始时间的畸形条目会被跳过（避免产出负时长
         或零时长切片，下游切音频会失败）。
     """
+    # 先统一换行，后续只按 \\n 处理，避免 \\r 残留或纯 \\r 文件无法分块。
+    text = (content or "").replace("\r\n", "\n").replace("\r", "\n")
+    lines = text.split("\n")
     cues: List[SubtitleCue] = []
-    # 按空行分块，每块内部找时间轴行，其余非空行拼成文本。
-    blocks = re.split(r"\r?\n\s*\r?\n", content.strip())
-    for block in blocks:
-        lines = [ln for ln in block.splitlines() if ln.strip() != ""]
-        if not lines:
-            continue
-        time_line_idx = None
-        m = None
-        for i, ln in enumerate(lines):
-            m = _SRT_TIME_RE.search(ln)
-            if m:
-                time_line_idx = i
+    i = 0
+    n = len(lines)
+
+    while i < n:
+        # 跳过条目之间的空行
+        while i < n and not lines[i].strip():
+            i += 1
+        if i >= n:
+            break
+
+        # 可选的纯数字序号行
+        if lines[i].strip().isdigit():
+            i += 1
+            if i >= n:
                 break
-        if m is None or time_line_idx is None:
+
+        m = _SRT_TIME_RE.search(lines[i])
+        if not m:
+            # 当前行既不是序号也不是时间轴，跳过继续找下一条
+            i += 1
             continue
+
         start = _srt_ts_to_sec(*m.groups()[0:4])
         end = _srt_ts_to_sec(*m.groups()[4:8])
-        text_lines = lines[time_line_idx + 1:]
-        text = "\n".join(text_lines).strip()
-        if end <= start or not text:
-            continue
-        cues.append(SubtitleCue(start, end, text))
+        i += 1
+
+        text_lines: List[str] = []
+        while i < n:
+            raw = lines[i]
+            stripped = raw.strip()
+            # 空行：本条字幕结束
+            if not stripped:
+                break
+            # 下一组「纯数字序号 + 下一行是时间轴」：缺少空行分隔时的边界
+            if stripped.isdigit():
+                j = i + 1
+                while j < n and not lines[j].strip():
+                    j += 1
+                if j < n and _SRT_TIME_RE.search(lines[j]):
+                    break
+            # 下一行直接是时间轴（既无空行也无序号）：同样视为新条目开始
+            if _SRT_TIME_RE.search(raw):
+                break
+            text_lines.append(raw)
+            i += 1
+
+        cue_text = "\n".join(text_lines).strip()
+        if end > start and cue_text:
+            cues.append(SubtitleCue(start, end, cue_text))
+        # 若因「序号+时间轴」提前 break，外层循环会从该序号行重新解析，无需 i+=1
 
     cues.sort(key=lambda c: c.start)
     return cues
