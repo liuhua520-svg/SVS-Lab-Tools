@@ -2090,6 +2090,7 @@
 </template>
 
 <script setup lang="ts">
+import { confirmBatchPreviewReuse, normalizeBatchPreviewText } from './batchPreviewReuse'
 import { ref, reactive, computed, watch, onMounted, nextTick } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { useI18n } from 'vue-i18n'
@@ -3298,19 +3299,13 @@ const waitForBoxPreviewJobFinished = (boxId: number, jobId: string): Promise<any
   })
 }
 
-// 每个框的引擎 / 音色 / 语速·音调·音量 / 语种 / Qwen3-TTS 选项任一变化
-// 都会让已生成的分段预览音频与当前输入不再对应——清空该框的 previewId
-// 让"开始处理"对这一个框退回"先合成再对齐"的完整流程，而不是悄悄拿
-// 旧音频去对齐新参数。这里只清空 previewId（保留试听音频/句数展示），
-// 生成新预览仍需用户手动点击按钮触发。
-//
-// 文本（box.text）单独处理，不在下面的 watch 里自动清空：文本变化改
-// 判定交给提交前的确认弹窗（用户可能只是想微调措辞，仍想复用原有预览
-// 音频的语气/停顿去对齐），而不是像其它字段一样一变化就静默失效。
-// 用一个按框缓存的"签名"字符串（不含 text）来判断"其它字段"是否变化，
-// 避免共享语种切换或其它无关框的变化互相影响。
-// （watch 本身需要在 boxes 声明之后才能建立，定义见下方 boxes 声明处）
-const _boxSegmentPreviewSignatures = new Map<number, string>()
+// 文本和合成参数变化都保留预览，提交前逐框询问用户，不静默作废。
+// 签名只使用真正发往预览接口的参数，不能混用数组和 options 对象。
+// 提交前用户在"文本已变化"弹窗里明确选了"仍复用预览"的框 id 集合，
+// 由 startProcessing 写入、buildFormData 读取（带 force_preview_reuse_{i}）。
+const _forcePreviewReuseBoxIds = new Set<number>()
+const _regeneratePreviewBoxIds = new Set<number>()
+const confirmingPreviews = ref(false)
 // 不含 text 的"其它字段"签名——与后端 _tts_preview_take() 校验字段一一
 // 对应（只是去掉了 text，text 单独比对）。ttsSentenceGapSec 是页面顶部
 // 全局共享的句间静音间隔（不像语速/音调/音量那样按框独立设置），一变化
@@ -3320,16 +3315,9 @@ const _boxSegmentPreviewOtherSignature = (box: DialogueBox, language: string, qw
   JSON.stringify([
     box.ttsEngine, box.ttsVoice, box.ttsRate, box.ttsPitch, box.ttsVolume, language, qwen3OptionsJson, sentenceGapSec,
   ])
-const _boxSegmentPreviewSignature = (box: DialogueBox, language: string, sentenceGapSec: number) =>
-  JSON.stringify([
-    box.text, box.ttsEngine, box.ttsVoice, box.ttsRate, box.ttsPitch, box.ttsVolume, language,
-    box.ttsQwen3Mode, box.ttsQwen3Size, box.ttsQwen3Instruct, box.ttsQwen3Emotion, box.ttsQwen3Seed, box.ttsQwen3RefText,
-    box.ttsQwen3XVectorOnly, box.ttsQwen3RefAudioFile?.name || '', box.ttsQwen3RefAudioPath,
-    sentenceGapSec,
-  ])
 
 const runBoxSegmentPreview = async (box: DialogueBox) => {
-  const text = (box.text || '').trim()
+  const text = normalizeBatchPreviewText(box.text || '')
   if (!text || !boxQwen3TtsModeReady(box)) return
 
   const mySeq = ++boxSegmentPreviewSeq
@@ -3342,6 +3330,13 @@ const runBoxSegmentPreview = async (box: DialogueBox) => {
     const rate = `${box.ttsRate >= 0 ? '+' : ''}${box.ttsRate}%`
     const pitch = `${box.ttsPitch >= 0 ? '+' : ''}${box.ttsPitch}Hz`
     const volume = `${box.ttsVolume >= 0 ? '+' : ''}${box.ttsVolume}%`
+    // 请求发出时保存；不能等合成结束后再读取用户可能已改过的参数。
+    const snapshot = {
+      text,
+      otherSig: _boxSegmentPreviewOtherSignature(
+        box, effectiveLanguage, JSON.stringify(qwen3_tts_options || {}), ttsSentenceGapSec.value,
+      ),
+    }
     const res = await fetch('/api/tts/synthesize_preview', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -3403,15 +3398,8 @@ const runBoxSegmentPreview = async (box: DialogueBox) => {
     box.ttsSegmentPreviewWarnings = result.warnings || []
     box.ttsSegmentPreviewError = ''
     box.ttsSegmentPreviewProgress = null
-    // 记录这一刻的"预览时参数"快照：text 单独存，其它字段（含 qwen3
-    // 选项序列化后的 JSON）拼成一份签名——提交前会分别比对这两部分，
-    // 决定是走"弹窗询问"还是"静默作废"。
-    box.ttsSegmentPreviewSnapshot = {
-      text,
-      otherSig: _boxSegmentPreviewOtherSignature(
-        box, effectiveLanguage, JSON.stringify(qwen3_tts_options || {}), ttsSentenceGapSec.value,
-      ),
-    }
+    // 使用请求时快照，合成期间的修改必须在提交时触发确认。
+    box.ttsSegmentPreviewSnapshot = snapshot
   } catch (e: any) {
     box.ttsSegmentPreviewUrl = ''
     box.ttsSegmentPreviewId = ''
@@ -3833,56 +3821,7 @@ watch(() => boxSettings.value.draft.jaDisableKatakana, (enabled) => {
 })
 
 
-// 分段预览失效判定 watch（定义见上方 _boxSegmentPreviewOtherSignature /
-// _boxSegmentPreviewSignature 注释）：必须放在 boxes 声明之后，否则会在
-// <script setup> 顶层执行阶段抛出"used before its declaration"的运行时
-// 错误，导致整个组件挂载失败、页面空白。
-//
-// 用两套签名分别判断：
-//   - "其它字段"签名（不含 text）变化 → 静默清空 previewId（复用预览=否，
-//     不弹窗——音色/引擎/语速等都变了，没有"仍然复用"的意义）。
-//   - 仅 text 变化（其它字段签名不变）→ 不在这里清空 previewId，交给
-//     提交前 startProcessing() 里的确认弹窗处理（是/否/取消三选一）。
-// 注意：qwen3_tts_options 里参考音频用文件名（而非完整 base64 内容）作为
-// 变化判定的轻量代理，与旧版全量签名的做法一致——这里只是"是否变化"的
-// 判定，不是实际提交内容，足够检测到用户换了一份参考音频文件。
-watch(
-  [boxes, sharedLanguage, ttsSentenceGapSec],
-  ([currentBoxes]) => {
-    for (const box of currentBoxes) {
-      const qwen3OptionsSig = JSON.stringify([
-        box.ttsQwen3Mode, box.ttsQwen3Size, box.ttsQwen3Instruct, box.ttsQwen3Emotion, box.ttsQwen3Seed, box.ttsQwen3RefText,
-        box.ttsQwen3XVectorOnly, box.ttsQwen3RefAudioFile?.name || '', box.ttsQwen3RefAudioPath,
-      ])
-      const effectiveLanguage = boxEffectiveLanguage(box)
-      const otherSig = _boxSegmentPreviewOtherSignature(box, effectiveLanguage, qwen3OptionsSig, ttsSentenceGapSec.value)
-      const fullSig = _boxSegmentPreviewSignature(box, effectiveLanguage, ttsSentenceGapSec.value)
-      const prevFullSig = _boxSegmentPreviewSignatures.get(box.id)
-
-      if (prevFullSig !== undefined && box.ttsSegmentPreviewId) {
-        const snapshot = box.ttsSegmentPreviewSnapshot
-        // 只有在有快照可比对、且这次变化确实来自"其它字段"（而不是单纯
-        // 文本变化）时才静默清空；没有快照（例如旧数据/异常状态）时退回
-        // 旧逻辑，任何变化都清空，避免用一份完全无法比对的预览去复用。
-        if (snapshot) {
-          if (snapshot.otherSig !== otherSig) {
-            box.ttsSegmentPreviewId = ''
-            box.ttsSegmentPreviewSnapshot = null
-          }
-        } else if (prevFullSig !== fullSig) {
-          box.ttsSegmentPreviewId = ''
-        }
-      }
-      _boxSegmentPreviewSignatures.set(box.id, fullSig)
-    }
-    // 清理已删除对话框留下的签名缓存，避免无限增长。
-    const liveIds = new Set(currentBoxes.map((b) => b.id))
-    for (const id of _boxSegmentPreviewSignatures.keys()) {
-      if (!liveIds.has(id)) _boxSegmentPreviewSignatures.delete(id)
-    }
-  },
-  { deep: true, immediate: true },
-)
+// 不再监听并清空预览 ID：所有差异由提交前逐框弹窗决定。
 
 const MAX_BOXES = 1000
 
@@ -4388,7 +4327,7 @@ const stopping = ref(false)
 // 「仅生成工程」模式下，至少要有一个对话框同时提供音频与 LAB/MIDI，
 // 否则全部对话框都会被跳过、无法生成任何音轨（与后端校验一致）。
 const isSubmitDisabled = computed(() => {
-  if (processing.value) return true
+  if (processing.value || confirmingPreviews.value) return true
   if (boxes.value.some((b) => b.ttsSegmentPreviewLoading)) return true
   if (inputMode.value === 'tts') {
     return !boxes.value.some((b) => b.text.trim() && boxQwen3TtsModeReady(b))
@@ -4493,7 +4432,12 @@ const buildFormData = async (): Promise<FormData> => {
         // ttsSegmentPreviewId 仍然有效——带给后端复用已经合成好的分句
         // 音频，跳过重新合成直接对齐；否则是空字符串，该框退回"先合成
         // 再对齐"的完整流程。
-        fd.append(`tts_preview_id_${i}`, box.ttsSegmentPreviewId)
+        // force_preview_reuse_{i}：用户在"文本已变化"弹窗里明确选了
+        // "仍复用预览"时带上，后端跳过该框的 text 字段校验。
+        fd.append(`tts_preview_id_${i}`, _regeneratePreviewBoxIds.has(box.id) ? '' : box.ttsSegmentPreviewId)
+        if (_forcePreviewReuseBoxIds.has(box.id)) {
+          fd.append(`force_preview_reuse_${i}`, 'true')
+        }
 
         // Qwen3-TTS 专用参数：与 MFAProcessor.vue 单文件提交同款逻辑，
         // 按框独立组装。参考音频走 multipart 文件字段（ref_audio_{i}），
@@ -4781,6 +4725,8 @@ const pollJob = (jobId: string): Promise<void> => {
 
 
 const startProcessing = async () => {
+  if (processing.value || confirmingPreviews.value ||
+      boxes.value.some(b => b.ttsSegmentPreviewLoading)) return
   // 校验入口是否有可提交的框：TTS跟读模式下没有 audioFile 的概念（音频
   // 当场合成），用"文本非空 + 该框 TTS 参数已就绪"判断；音频跟读模式
   // 沿用原有的 audioFile 判断。与上面 isSubmitDisabled 的分支逻辑保持
@@ -4805,72 +4751,71 @@ const startProcessing = async () => {
     return
   }
 
-  // 提交前逐框核对"预览复用"：只处理 inputMode==='tts' 且当前仍带着
-  // ttsSegmentPreviewId、并且留有生成预览时快照的框（没有快照的旧数据
-  // 已经在上面的 watch 里退回"任一变化就清空"的旧逻辑，这里不会再遇到）。
-  //   - 快照的 text ≠ 当前文本 → 弹窗询问用户三选一：
-  //       是   → 复用预览=是（强制沿用旧预览音频去对齐，忽略文本已变化）
-  //       否   → 复用预览=否（清空该框 previewId，退回完整合成+对齐）
-  //       取消 → 中止本次提交，不做任何处理
-  //     多个框同时命中时按框顺序依次弹窗，任意一次点了"取消"立即中止
-  //     整个提交，之前已经处理过的框也不生效（不提交半份结果）。
-  //   - 快照的"其它字段"签名与当前不一致 → 静默复用预览=否（不弹窗）；
-  //     正常情况下 watch 应该已经处理过了，这里只是提交前最后一道保险。
+  // 所有差异逐框询问；所有框确认完成后才提交。
+  // 重新合成只影响本次请求，不销毁旧预览；关闭任一弹窗则整批不提交。
+  _forcePreviewReuseBoxIds.clear()
+  _regeneratePreviewBoxIds.clear()
   if (inputMode.value === 'tts') {
-    for (let i = 0; i < boxes.value.length; i++) {
-      const box = boxes.value[i]
-      if (!box.ttsSegmentPreviewId || !box.ttsSegmentPreviewSnapshot) continue
-
-      const currentText = (box.text || '').trim()
-      const snapshot = box.ttsSegmentPreviewSnapshot
-      const qwen3OptionsSig = JSON.stringify([
-        box.ttsQwen3Mode, box.ttsQwen3Size, box.ttsQwen3Instruct, box.ttsQwen3Emotion, box.ttsQwen3Seed, box.ttsQwen3RefText,
-        box.ttsQwen3XVectorOnly, box.ttsQwen3RefAudioFile?.name || '', box.ttsQwen3RefAudioPath,
-      ])
-      const currentOtherSig = _boxSegmentPreviewOtherSignature(box, boxEffectiveLanguage(box), qwen3OptionsSig, ttsSentenceGapSec.value)
-
-      if (snapshot.otherSig !== currentOtherSig) {
-        // 其它字段已变化：静默作废，不弹窗。
-        box.ttsSegmentPreviewId = ''
-        box.ttsSegmentPreviewSnapshot = null
-        continue
+    confirmingPreviews.value = true
+    try {
+      const checks = []
+      for (let i = 0; i < boxes.value.length; i++) {
+        const box = boxes.value[i]
+        if (!box.text.trim() || !boxQwen3TtsModeReady(box)) continue
+        const options = await buildBoxQwen3TtsOptionsForPreview(box)
+        checks.push({
+          id: box.id, index: i + 1, previewId: box.ttsSegmentPreviewId,
+          audioUrl: box.ttsSegmentPreviewUrl, snapshot: box.ttsSegmentPreviewSnapshot,
+          text: box.text,
+          otherSig: _boxSegmentPreviewOtherSignature(
+            box, boxEffectiveLanguage(box), JSON.stringify(options || {}), ttsSentenceGapSec.value,
+          ),
+        })
       }
-
-      if (snapshot.text !== currentText) {
-        let action: 'confirm' | 'cancel' | 'close'
+      const choices = await confirmBatchPreviewReuse(checks, async row => {
         try {
-          action = await new Promise<'confirm' | 'cancel' | 'close'>((resolve, reject) => {
-            ElMessageBox.confirm(
-              t('dialogue.ttsPreviewMismatchBody', { index: i + 1 }),
+          await ElMessageBox.confirm(
+              t('dialogue.ttsPreviewMismatchBody', { index: row.index }),
               t('dialogue.ttsPreviewMismatchTitle'),
               {
                 type: 'warning',
                 distinguishCancelAndClose: true,
                 showClose: true,
                 closeOnClickModal: false,
-                closeOnPressEscape: false,
+                closeOnPressEscape: true,
                 confirmButtonText: t('dialogue.ttsPreviewMismatchReuse'),
                 cancelButtonText: t('dialogue.ttsPreviewMismatchRegenerate'),
               },
-            ).then(() => resolve('confirm')).catch((reason) => {
-              if (reason === 'cancel' || reason === 'close') resolve(reason)
-              else reject(reason)
-            })
-          })
-        } catch {
-          return
+          )
+          return 'confirm'
+        } catch (reason) {
+          if (reason === 'cancel' || reason === 'close') return reason
+          throw reason
         }
-        if (action === 'close') {
-          // 取消：中止本次提交，不做任何处理。
-          return
+      })
+      if (!choices) return
+      // 用户确认期间若有异步设置变更，停止本次提交，避免授权被套到新内容。
+      for (const check of checks) {
+        const box = boxes.value.find(b => b.id === check.id)
+        if (!box || check.previewId !== box.ttsSegmentPreviewId ||
+            normalizeBatchPreviewText(check.text) !== normalizeBatchPreviewText(box.text) ||
+            check.otherSig !== _boxSegmentPreviewOtherSignature(
+              box, boxEffectiveLanguage(box),
+              JSON.stringify((await buildBoxQwen3TtsOptionsForPreview(box)) || {}),
+              ttsSentenceGapSec.value,
+            )) {
+          throw new Error('确认期间对话内容发生变化，请重新点击“开始处理”。')
         }
-        if (action === 'cancel') {
-          // 否：不复用旧预览，清空该框 previewId，退回完整合成+对齐流程。
-          box.ttsSegmentPreviewId = ''
-          box.ttsSegmentPreviewSnapshot = null
-        }
-        // 是：什么都不做，继续往下走，该框 previewId 原样带给后端复用。
       }
+      for (const [id, choice] of choices) {
+        if (choice === 'reuse') _forcePreviewReuseBoxIds.add(id)
+        else _regeneratePreviewBoxIds.add(id)
+      }
+    } catch (e: any) {
+      ElMessage.warning(e?.message || String(e))
+      return
+    } finally {
+      confirmingPreviews.value = false
     }
   }
 
@@ -4914,8 +4859,7 @@ const startProcessing = async () => {
     // 现在支持反复复用（每次使用只复制副本去对齐，不消费/删除缓存
     // 原件），只要某个框没有改动文本/引擎/音色/语速/音调/音量，即使
     // 不重新生成预览、连续多次点击共享的"开始处理"，也应该一直复用
-    // 同一份预览音频。previewId 真正失效的时机交给下面按框签名比对的
-    // watch，以及用户主动为该框点击"重新生成预览"时处理。
+    // 同一份预览音频。用户主动重新生成预览时才替换原 ID 和快照。
   } catch (e: any) {
     if (e instanceof JobCancelledError) {
       ElMessage.info(`⏹ ${t('dialogue.jobCancelled')}`)

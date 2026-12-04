@@ -3606,8 +3606,11 @@ const fileToBase64 = (file: File): Promise<string> => new Promise((resolve, reje
 // qwen3_tts_options_json）。生成预览成功时用它存一份快照，提交前再用
 // 它算一份"当前值"去比对，两处都从这一个函数取值，避免各写一遍导致
 // 字段顺序/格式不小心对不上。
+// 与后端 _normalize_preview_text 对齐，避免 \r\n / \n 假差异触发误报弹窗
+const normalizePreviewText = (s: string) => (s || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim()
+
 const buildTtsReuseCompareParams = async (): Promise<Record<string, string>> => ({
-  text: (formData.value.text || '').trim(),
+  text: normalizePreviewText(formData.value.text || ''),
   engine: ttsConfig.value.engine,
   voice: ttsConfig.value.voice,
   rate: `${ttsConfig.value.rateNum >= 0 ? '+' : ''}${ttsConfig.value.rateNum}%`,
@@ -3620,7 +3623,7 @@ const buildTtsReuseCompareParams = async (): Promise<Record<string, string>> => 
 
 const runSegmentPreview = async () => {
   if (inputMode.value !== 'tts') return
-  const text = (formData.value.text || '').trim()
+  const text = normalizePreviewText(formData.value.text || '')
   if (!text || !qwen3TtsModeReady.value) {
     clearPreviewJobPolling()
     segmentPreview.value = {
@@ -3636,6 +3639,24 @@ const runSegmentPreview = async () => {
   segmentPreview.value.progress = null
   try {
     const qwen3_tts_options = await buildQwen3TtsOptionsForPreview()
+    // 【关键】快照必须在发起请求的那一刻采集，而不是等合成完成后再采。
+    // Qwen3-TTS 等慢引擎可能跑几分钟，期间用户若改了文本/参数，原先在
+    // "完成时"采集的快照会记录到新文本，但后端缓存里存的仍是请求时的旧
+    // 文本——两边对不上，"开始处理"就会误判预览已过期并重新合成一遍
+    // （日志里典型症状：字段 'text' 不一致（长度 N → M），复用预览=否）。
+    // 这里用与本次请求 body 完全一致的字段写快照，保证后续比对的是
+    // "真正参与过这次合成"的那份参数。
+    const snapshotParams: Record<string, string> = {
+      text,
+      engine: ttsConfig.value.engine,
+      voice: ttsConfig.value.voice,
+      rate: `${ttsConfig.value.rateNum >= 0 ? '+' : ''}${ttsConfig.value.rateNum}%`,
+      volume: `${ttsConfig.value.volumeNum >= 0 ? '+' : ''}${ttsConfig.value.volumeNum}%`,
+      pitch: `${ttsConfig.value.pitchNum >= 0 ? '+' : ''}${ttsConfig.value.pitchNum}Hz`,
+      language: formData.value.language,
+      qwen3_tts_options_json: JSON.stringify(qwen3_tts_options || {}),
+      sentence_gap_sec: String(ttsConfig.value.sentenceGapSec),
+    }
     const res = await fetch('/api/tts/synthesize_preview', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -3644,9 +3665,9 @@ const runSegmentPreview = async () => {
         language: formData.value.language,
         engine: ttsConfig.value.engine,
         voice: ttsConfig.value.voice,
-        rate: `${ttsConfig.value.rateNum >= 0 ? '+' : ''}${ttsConfig.value.rateNum}%`,
-        pitch: `${ttsConfig.value.pitchNum >= 0 ? '+' : ''}${ttsConfig.value.pitchNum}Hz`,
-        volume: `${ttsConfig.value.volumeNum >= 0 ? '+' : ''}${ttsConfig.value.volumeNum}%`,
+        rate: snapshotParams.rate,
+        pitch: snapshotParams.pitch,
+        volume: snapshotParams.volume,
         qwen3_tts_options,
         sentence_gap_sec: ttsConfig.value.sentenceGapSec,
       }),
@@ -3683,9 +3704,8 @@ const runSegmentPreview = async () => {
 
     if (segmentPreview.value.audioUrl) URL.revokeObjectURL(segmentPreview.value.audioUrl)
     const blob = await (await fetch(`data:audio/wav;base64,${result.audio_base64}`)).blob()
-    // 预览成功那一刻的参数快照——之后"开始处理"提交前会拿当前参数和
-    // 这份快照逐字段比对，任一字段不同就必须先弹窗询问用户。
-    const snapshotParams = await buildTtsReuseCompareParams()
+    // 使用请求发起时采集的 snapshotParams（见上方注释），不要在这里再
+    // 调 buildTtsReuseCompareParams()——那时的 formData 可能已被用户改过。
     segmentPreview.value = {
       loading: false,
       audioUrl: URL.createObjectURL(blob),
@@ -3708,36 +3728,8 @@ const runSegmentPreview = async () => {
   }
 }
 
-// "生成预览"按钮的统一点击入口：
-//   - 还没有预览音频 → 和以前一样，调用 runSegmentPreview() 合成一份预览。
-//   - 已经有预览音频 → 不再重新调用 TTS，而是直接按这份现成的预览音频
-//     跟读对齐（等同于点击"开始处理"，会带上仍然有效的 previewId 给
-//     后端复用）。真正想要换一条新的预览音频，需要点旁边单独的"重新
-//     生成"小图标按钮（runSegmentPreview），不会被这里误触。
-// 引擎 / 音色 / 语速·音调·音量 / 语种 / Qwen3-TTS 选项任一变化都会让
-// 已生成的预览音频与当前输入不再对应——立即清空 previewId 让"开始
-// 处理"退回完整流程，而不是悄悄拿旧音频去对齐新参数。
-//
-// 注意：这里的监听列表故意不包含 formData.value.text——文本变化不在
-// 这里静默清空 previewId，而是留给 processAudio() 提交前的确认弹窗
-// 处理（用户可能只是想微调措辞，仍想复用原有预览音频的语气/停顿去
-// 对齐，需要弹窗询问是/否/取消，而不是像其它字段一样一变化就直接
-// 作废）。若这里也监听 text，会在用户打字的瞬间就把 previewId 清空，
-// 导致提交时永远读不到"预览时的文本快照"，弹窗判断也就永远不会触发。
-watch(
-  () => [
-    formData.value.language, ttsConfig.value.engine, ttsConfig.value.voice,
-    ttsConfig.value.rateNum, ttsConfig.value.pitchNum, ttsConfig.value.volumeNum,
-    qwen3TtsMode.value, qwen3TtsSize.value, qwen3TtsInstruct.value, qwen3TtsRefText.value,
-    qwen3TtsXVectorOnly.value, qwen3TtsRefAudioFile.value, qwen3TtsRefAudioPath.value,
-  ],
-  () => {
-    if (inputMode.value === 'tts' && segmentPreview.value.previewId) {
-      segmentPreview.value.previewId = ''
-      segmentPreview.value.snapshotParams = null
-    }
-  },
-)
+// 保留预览 ID 和快照，在 processAudio 提交前统一比较全部合成参数。
+// 参数变化时停止提交；恢复原参数后仍能复用，不能留着播放器却清掉 ID。
 
 const openNarratorManager = () => {
   // 打开"语音预设管理"时，用主面板当前的引擎/音色/语速/音调/音量预填表单，
@@ -4388,14 +4380,22 @@ const processAudio = async () => {
 
     // 提交前的"预览复用"确认：
     //   - 若"其它字段"（引擎/音色/语速/音调/音量/语种/Qwen3 选项）与生成
-    //     预览时的快照不一致 → 静默复用预览=否，不弹窗（这些字段一变化
-    //     就直接判定预览已经对不上，没有"仍然复用"的意义；正常情况下
-    //     上面的 watch 已经处理过了，这里是提交前最后一道保险）。
+    //     预览时的快照不一致 → 提示并停止，不能静默退回重新合成。
     //   - 若只有 text 与快照不一致（其它字段都相同）→ 必须弹窗询问用户
     //     三选一：
-    //       是   → 复用预览=是（沿用这份预览音频去对齐，忽略文本已变化）
+    //       是   → 复用预览=是（沿用这份预览音频去对齐，忽略文本已变化；
+    //               同时带 force_preview_reuse=true，让后端跳过 text 字段
+    //               校验——否则后端 _tts_preview_take 仍会因 text 不一致
+    //               拒绝复用，等于弹窗选了"是"却还是重新合成）
     //       否   → 复用预览=否（退回"先合成再对齐"的完整流程）
     //       取消 → 中止本次提交，什么都不做
+    let forcePreviewReuse = false
+    // 可播放的旧音频并不代表后端仍有可复用的缓存。不能静默退回合成。
+    if (segmentPreview.value.audioUrl &&
+        (!segmentPreview.value.previewId || !segmentPreview.value.snapshotParams)) {
+      ElMessage.warning('当前预览已失效，已停止处理，未重新合成。请手动点击“重新生成预览”。')
+      return
+    }
     if (segmentPreview.value.previewId && segmentPreview.value.snapshotParams) {
       const current = await buildTtsReuseCompareParams()
       const snapshot = segmentPreview.value.snapshotParams
@@ -4403,9 +4403,8 @@ const processAudio = async () => {
         (key) => key !== 'text' && snapshot[key] !== (current as Record<string, string>)[key],
       )
       if (otherFieldsMismatched) {
-        // 其它字段已变化：静默作废，不弹窗。
-        segmentPreview.value.previewId = ''
-        segmentPreview.value.snapshotParams = null
+        ElMessage.warning('合成参数与预览不一致，已停止处理，未重新合成。请恢复原参数，或手动点击“重新生成预览”。')
+        return
       } else if (snapshot.text !== current.text) {
         let action: 'confirm' | 'cancel' | 'close'
         try {
@@ -4438,8 +4437,10 @@ const processAudio = async () => {
           // 否：不复用旧预览，清空 previewId 让后端走完整合成+对齐流程。
           segmentPreview.value.previewId = ''
           segmentPreview.value.snapshotParams = null
+        } else {
+          // 是：强制复用，忽略 text 差异（后端需配合 force_preview_reuse）。
+          forcePreviewReuse = true
         }
-        // 是：什么都不做，继续往下走，previewId 原样带给后端复用。
       }
     }
 
@@ -4465,7 +4466,8 @@ const processAudio = async () => {
 
     try {
       const formDataObj = new FormData()
-      formDataObj.append('text', formData.value.text)
+      // 与预览请求一致：提交前 trim，避免前后空白导致后端 text 比对失败。
+      formDataObj.append('text', normalizePreviewText(formData.value.text || ''))
       formDataObj.append('language', formData.value.language)
       formDataObj.append('engine', ttsConfig.value.engine)
       formDataObj.append('narrator_id', ttsConfig.value.narratorId || '')
@@ -4525,7 +4527,12 @@ const processAudio = async () => {
       // 如果之前手动点过"生成预览"且文本/参数之后未再变化，previewId 仍然
       // 有效——带给后端复用已经合成好的分句音频，跳过重新合成直接对齐；
       // 否则这里是空字符串，后端会走"先合成再对齐"的完整流程。
+      // force_preview_reuse：用户在"文本已变化"弹窗里明确选了"仍复用预览"
+      // 时为 true，后端会跳过 text 字段校验（其它合成参数仍必须一致）。
       formDataObj.append('preview_id', segmentPreview.value.previewId)
+      if (forcePreviewReuse) {
+        formDataObj.append('force_preview_reuse', 'true')
+      }
 
       if (processingMode.value === 'full') {
         formDataObj.append('format', formData.value.outputFormat)
