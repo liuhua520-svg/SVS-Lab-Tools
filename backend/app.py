@@ -564,7 +564,19 @@ def _tts_preview_cleanup_dir(entry: dict) -> None:
             pass
 
 
+def _normalize_preview_text(text: str) -> str:
+    """
+    预览复用比对用的文本规范化：统一换行（\r\n / \r → \n）并去掉首尾空白。
+    Windows 文本框 / JSON body / multipart form 之间经常出现换行符风格不一致，
+    导致肉眼相同的文本长度差十几个字符（例如 295→307）、复用被误判失败。
+    """
+    return (text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+
+
 def _tts_preview_store(entry: dict) -> str:
+    # 入库前规范化 text，保证后续日志/比对一致。
+    if "text" in entry and isinstance(entry["text"], str):
+        entry = {**entry, "text": _normalize_preview_text(entry["text"])}
     preview_id = uuid.uuid4().hex
     with _TTS_PREVIEW_LOCK:
         _TTS_PREVIEW_CACHE[preview_id] = entry
@@ -577,19 +589,14 @@ def _tts_preview_store(entry: dict) -> str:
     return preview_id
 
 
-def _tts_preview_take(preview_id: str, expected: dict) -> Optional[dict]:
+def _tts_preview_take(preview_id: str, expected: dict,
+                      ignore_keys: Optional[set] = None) -> Optional[dict]:
     """
-    读取一条预览记录，仅当其合成参数与当前提交的 expected 完全一致时才
-    返回；否则返回 None（调用方应退回完整合成+对齐流程）。
+    读取一条预览记录，仅当其合成参数与当前提交的 expected 一致时才返回。
 
-    注意：匹配成功时**不会**把这条记录从缓存里移除——用户可能会不改动
-    文本/参数、连续多次点击"开始处理"，每次都应该复用同一份预览音频去
-    对齐，而不是第一次点击后就必须重新生成。缓存条目只在两种情况下被
-    清理：① 这里校验参数不匹配（预览已过期，对应的磁盘产物没有继续
-    保留的意义）；② 用户点击"重新生成预览"生成了新的 preview_id，旧
-    条目会在缓存超过 _TTS_PREVIEW_MAX_ENTRIES 时被 _tts_preview_store
-    的 LRU 淘汰清理。调用方每次使用返回的 segments_dir / wav_path 时，
-    必须自行复制副本去操作，不能直接修改或删除这两个路径本身。
+    ignore_keys：仅在用户明确同意复用旧音频时跳过 text。
+    换行格式差异先规范化；真正的文本变化不能被静默忽略。
+    不匹配也不删除缓存，用户恢复原参数后仍能再次复用。
     """
     if not preview_id:
         return None
@@ -598,26 +605,33 @@ def _tts_preview_take(preview_id: str, expected: dict) -> Optional[dict]:
     if not entry:
         logger.info(f"[预览复用] preview_id={preview_id} 在缓存中不存在（可能已被 LRU 淘汰，或进程重启后缓存已清空）")
         return None
-    for key, value in expected.items():
-        if entry.get(key) != value:
-            # 诊断日志：把导致复用失败的具体字段和新旧值打出来，方便定位
-            # 是文本被前端悄悄改动了、还是某个联动 watcher 在用户不知情
-            # 的情况下重置了音色/参数（例如切了一下语种又切回来，但
-            # ttsConfig.voice 已经被清空重选）。仅在真正命中 mismatch 时
-            # 才打印，不影响正常复用路径的日志量。文本字段较长，只打印
-            # 长度 + 前后片段，避免刷屏。
-            old_v, new_v = entry.get(key), value
-            if key == "text" and isinstance(old_v, str) and isinstance(new_v, str):
-                logger.info(
-                    f"[预览复用] 字段 'text' 不一致（长度 {len(old_v)} → {len(new_v)}），"
-                    f"预览时='{old_v[:40]}...{old_v[-20:]}' 本次='{new_v[:40]}...{new_v[-20:]}'"
-                )
-            else:
-                logger.info(f"[预览复用] 字段 '{key}' 不一致：预览时={old_v!r} 本次={new_v!r}")
-            with _TTS_PREVIEW_LOCK:
-                _TTS_PREVIEW_CACHE.pop(preview_id, None)
-            _tts_preview_cleanup_dir(entry)
+    skip = set(ignore_keys or set())
+
+    expected_norm = dict(expected)
+    if "text" in expected_norm and isinstance(expected_norm["text"], str):
+        expected_norm["text"] = _normalize_preview_text(expected_norm["text"])
+
+    for key, value in expected_norm.items():
+        if key in skip:
+            continue
+        entry_val = entry.get(key)
+        if key == "text":
+            entry_val = _normalize_preview_text(entry_val)
+        if entry_val != value:
+            old_v, new_v = entry.get(key), expected.get(key)
+            logger.info(f"[预览复用] 字段 '{key}' 不一致：预览时={old_v!r} 本次={new_v!r}")
             return None
+
+    # 诊断：text 实际是否一致（不影响复用结论）
+    cached_text = entry.get("text") or ""
+    incoming_text = expected_norm.get("text") or ""
+    if cached_text != incoming_text:
+        logger.info(
+            f"[预览复用] text 有差异但仍复用（长度 {len(cached_text)} → {len(incoming_text)}，"
+            f"用户已确认复用；对齐沿用预览的分句文本和音频）"
+        )
+    else:
+        logger.info(f"[预览复用] preview_id={preview_id} 命中缓存，参数一致")
     return entry
 
 
@@ -2944,17 +2958,51 @@ def dialogue_process():
                     # 字符串参与比对，确保 Instruct / 参考音频等任一改动
                     # 都会让旧预览失效。
                     box_preview_id = request.form.get(f"tts_preview_id_{i}", "").strip()
-                    box_preview_entry = _tts_preview_take(box_preview_id, {
-                        "text": tts_text, "engine": tts_engine_i, "voice": tts_voice,
-                        "rate": tts_rate_i, "volume": tts_volume_i, "pitch": tts_pitch_i,
-                        "language": box_effective_language,
-                        "qwen3_tts_options_json": json.dumps(box_qwen3_tts_options or {}, sort_keys=True),
-                        "sentence_gap_sec": tts_sentence_gap_sec,
-                    }) if box_preview_id else None
+                    # 仅在逐框弹窗明确确认后，允许沿用旧音频及其合成参数。
+                    box_force_reuse = request.form.get(
+                        f"force_preview_reuse_{i}", ""
+                    ).lower() in ("1", "true", "yes")
+                    box_preview_entry = _tts_preview_take(
+                        box_preview_id,
+                        {
+                            "text": tts_text, "engine": tts_engine_i, "voice": tts_voice,
+                            "rate": tts_rate_i, "volume": tts_volume_i, "pitch": tts_pitch_i,
+                            "language": box_effective_language,
+                            "qwen3_tts_options_json": json.dumps(box_qwen3_tts_options or {}, sort_keys=True),
+                            "sentence_gap_sec": tts_sentence_gap_sec,
+                        },
+                        ignore_keys={
+                            "text", "engine", "voice", "rate", "volume", "pitch",
+                            "language", "qwen3_tts_options_json", "sentence_gap_sec",
+                        } if box_force_reuse else None,
+                    ) if box_preview_id else None
+                    if box_preview_id and (
+                        not box_preview_entry
+                        or not box_preview_entry.get("sentences")
+                        or not Path(box_preview_entry.get("segments_dir") or "").is_dir()
+                        or not Path(box_preview_entry.get("wav_path") or "").is_file()
+                    ):
+                        return jsonify({
+                            "success": False, "code": "TTS_PREVIEW_NOT_REUSABLE",
+                            "error": f"第 {i + 1} 个对话框的预览已失效或参数不一致，已停止整批提交，未重新合成。请重新生成该框预览。",
+                        }), 409
                     if box_preview_entry:
                         tts_info["preview_segments_dir"] = box_preview_entry["segments_dir"]
                         tts_info["preview_sentences"] = box_preview_entry["sentences"]
                         tts_info["preview_wav_path"] = box_preview_entry["wav_path"]
+                        # 复用意味着保留旧声音/旧文本/旧停顿，而不是拿新参数
+                        # 解释旧音频。语言和间隔同时用于后续对齐及工程生成。
+                        text = tts_info["text"] = box_preview_entry["text"]
+                        for key in ("engine", "voice", "rate", "pitch", "volume"):
+                            tts_info[key] = box_preview_entry[key]
+                        tts_info["voice_source_tag"] = (
+                            "qwen3tts" if tts_info["engine"] == "qwen3_tts"
+                            else "narrator" if tts_info["engine"] == "windows_sapi"
+                            else "edgetts"
+                        )
+                        box_override = dict(box_override or {})
+                        box_override["language"] = box_preview_entry["language"]
+                        box_override["tts_sentence_gap_sec_override"] = box_preview_entry["sentence_gap_sec"]
                 # TTS 模式下极少见但仍保留兼容：若该框另外手动提供了 LAB/MIDI，
                 # 走下面同一套 _save_lab / _save_midi 保存逻辑，随后在
                 # run_dialogue_batch_job 里会优先沿用用户提供的 LAB/MIDI，
@@ -3856,13 +3904,39 @@ def tts_process():
         # 合成参数与预览时完全一致，直接复用预览阶段已经生成好的分句
         # 音频，后台任务只需要做对齐；否则（没点过预览 / 点完预览后又
         # 改了文本或参数）退回"先合成再对齐"的完整流程。
+        # force_preview_reuse：前端在"文本已变化"弹窗里用户明确选了
+        # "仍复用预览"时为 true，此时跳过 text 字段比对（其它合成参数
+        # 仍必须一致）。对齐阶段会用本次提交的新 text 去强制对齐旧音频。
         preview_id = payload.get("preview_id", "").strip()
-        preview_entry = _tts_preview_take(preview_id, {
-            "text": text, "engine": engine, "voice": voice,
-            "rate": rate, "volume": volume, "pitch": pitch, "language": language,
-            "qwen3_tts_options_json": json.dumps(qwen3_tts_options or {}, sort_keys=True),
-            "sentence_gap_sec": sentence_gap_sec,
-        }) if preview_id else None
+        force_preview_reuse = str(payload.get("force_preview_reuse", "")).lower() in ("1", "true", "yes")
+        if preview_id:
+            logger.info(
+                f"[预览复用] 收到 preview_id={preview_id}，force_preview_reuse={force_preview_reuse}"
+            )
+        # 换行差异由规范化处理；真实文本变化必须由用户明确确认。
+        preview_entry = _tts_preview_take(
+            preview_id,
+            {
+                "text": text, "engine": engine, "voice": voice,
+                "rate": rate, "volume": volume, "pitch": pitch, "language": language,
+                "qwen3_tts_options_json": json.dumps(qwen3_tts_options or {}, sort_keys=True),
+                "sentence_gap_sec": sentence_gap_sec,
+            },
+            ignore_keys={"text"} if force_preview_reuse else None,
+        ) if preview_id else None
+        # 带 preview_id 表示请求复用，不是授权再次调用昂贵的 TTS。
+        # 缓存丢失/参数不符/文件缺失时停止，让用户决定是否重新生成。
+        if preview_id and (
+            not preview_entry
+            or not preview_entry.get("sentences")
+            or not Path(preview_entry.get("segments_dir") or "").is_dir()
+            or not Path(preview_entry.get("wav_path") or "").is_file()
+        ):
+            return jsonify({
+                "success": False,
+                "code": "TTS_PREVIEW_NOT_REUSABLE",
+                "error": "预览已失效、文件缺失或与当前参数不一致，已停止处理，未重新合成。请恢复预览时的参数，或手动点击“重新生成预览”。",
+            }), 409
 
         job_id = uuid.uuid4().hex
         set_job(job_id, status="queued", created_at=datetime.now().isoformat())
