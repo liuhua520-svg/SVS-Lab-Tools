@@ -31,12 +31,17 @@ YourApp/
 │   └─ ...
 ├─ frontend/dist/
 └─ runtime/
-   ├─ mfa_env/       ← 命令行模式固定用这个环境
-   ├─ qwen3_env/
-   └─ nemo_env/
+   ├─ mfa_env/          ← 命令行模式固定用这个环境（主服务 / Qwen3-ASR·FA 本地）
+   ├─ whisperx_env/     ← 界面模式可选；WhisperX 微服务 :5854
+   ├─ nemo_env/         ← 界面模式可选；NeMo-FA :5852
+   └─ qwen3tts_env/     ← 界面模式可选；Qwen3-TTS :5853
 ```
 
-双击 `启动器.exe` 是正常的界面模式（托盘 + 原生窗口 + 三个后端服务）。
+> 旧版发布目录里可能仍有 `qwen3_env/`：Qwen3-ASR / Qwen3-ForcedAligner 已迁入
+> `.mfa_env` 主进程，该目录可删除；`qwen3_server.py` 仅保留下线提示。
+
+双击 `启动器.exe` 是正常的界面模式（托盘 + 原生窗口 + 最多四个后端进程：
+`app` 必启，`whisperx` / `nemo` / `qwen3tts` 可按设置跳过）。
 在**已经打开的命令行窗口**（cmd / PowerShell）里，把 `cmd` 作为第一个参数，
 就会切换成命令行一次性调用模式：
 
@@ -46,14 +51,14 @@ cd YourApp
 ```
 
 行为上，`launcher.py` 检测到 `argv[1] == "cmd"` 后，**不会**启动托盘、
-不会打开原生窗口、也不会拉起 qwen3/nemo 两个微服务，而是把整条命令原样转发给：
+不会打开原生窗口、也**不会**拉起 whisperx / nemo / qwen3tts 微服务，而是把整条命令原样转发给：
 
 ```
 runtime\mfa_env\python.exe backend\app.py cmd mfa-only -a in.wav -t "参考文本" -o out.lab
 ```
 
 子进程的 stdout/stderr、退出码都会原样透传回当前窗口，跑完就退出，
-不占用 5000 端口。因此打包后命令行模式下的所有子命令、参数，和下面第 2 节
+不占用 **5850** 端口。因此打包后命令行模式下的所有子命令、参数，和下面第 2 节
 `python app.py cmd ...` 是完全一样的，把 `python app.py` 替换成 `启动器.exe` 即可。
 
 > 命令行模式只依赖 `mfa_env`。如果 `runtime\mfa_env\python.exe` 不存在
@@ -364,12 +369,12 @@ python app.py cmd dialogue-batch --folder ./对话素材 -f vsqx -o out.vsqx
 | `ref_audio_base64` / `ref_audio_ext` | 参考音频改用 base64 内联提供时的替代写法，与 `ref_audio_path` 二选一 |
 | `x_vector_only` | 布尔，`mode="voice_clone"` 时是否只用音色特征、不用参考文本做韵律克隆 |
 
-> TTS 跟读固定依赖对应的服务已经在运行：`engine="edge_tts"`/`"windows_sapi"`
-> 不需要额外服务；`engine="qwen3_tts"` 需要 `qwen3tts_server.py`（与
-> `asr-subtitle` 依赖 `qwen3_server.py` 是两个不同的微服务，见 2.7 节的
-> 同类说明）。命令行下某个对话框 TTS 合成/对齐失败不会中断整批处理：
-> 失败的框会被跳过并计入返回结果的 `failed_count`/`boxes`，其余对话框
-> 照常继续。
+> TTS 跟读依赖：`engine="edge_tts"` / `"windows_sapi"` 不需要额外微服务；
+> `engine="qwen3_tts"` 需要本机已启动 `qwen3tts_server.py`（`.qwen3tts_env`，`:5853`）。
+> TTS 合成后的强制对齐固定走主进程内的 **Qwen3-ForcedAligner**（与 `asr-subtitle`
+> 使用的 Qwen3-ASR 一样，均在 `.mfa_env` 本地加载，不再依赖已下线的 `qwen3_server.py`）。
+> 命令行下某个对话框 TTS 合成/对齐失败不会中断整批处理：失败的框会被跳过并计入
+> 返回结果的 `failed_count`/`boxes`，其余对话框照常继续。
 
 `--folder DIR` 会扫描目录，按"去扩展名后的文件名"配对同名的音频（wav/mp3/flac/m4a/aac/ogg/wma/opus）
 与 `.lab`/`.mid`/`.midi`/`.txt` 文件——与网页版"导入文件夹（按文件名自动
@@ -420,7 +425,7 @@ python app.py cmd asr-subtitle -a song.wav -l zh -f lrc --split-at-sentence-end 
 |---|---|---|
 | `-a, --audio` | 输入音频或视频文件路径，**必填** | — |
 | `-l, --language` | 语言代码，`auto` 或 `zh`/`en`/`ja`/`ko`/`fr`/`de`/`es`/`ru` 等 | `auto` |
-| `--device` | `auto`/`cpu`/`cuda`，转发给 qwen3_server.py | `auto` |
+| `--device` | `auto`/`cpu`/`cuda`（主进程内加载 Qwen3-ASR） | `auto` |
 | `--batch-size` | Qwen3-ASR 推理批大小 | `8` |
 | `--max-chars` | 单条字幕最大字符数，超过则按标点二次拆分 | 内置默认值（34） |
 | `--split-at-sentence-end` | 无条件遇到句末标点就切成下一条字幕（开关） | 关闭 |
@@ -431,10 +436,10 @@ python app.py cmd asr-subtitle -a song.wav -l zh -f lrc --split-at-sentence-end 
 | `-f, --format` | `srt`/`lrc`/`txt`/`lab` | `srt` |
 | `-o, --output` | 字幕输出路径 | 音频同目录 `<stem>.<format>` |
 
-> 固定依赖 `qwen3_server.py` 已经在运行（通过 HTTP 调用
-> `127.0.0.1:5001/asr`）。正常双击 `启动器.exe` 的界面模式会自动拉起这个
-> 微服务；命令行模式不会替你启动，服务未就绪时会在开始识别前就检测到
-> 并给出明确报错（而不是卡住等 HTTP 超时）。
+> 【2026-08 起】`asr-subtitle` **不再**依赖独立的 `qwen3_server.py`。
+> Qwen3-ASR 在 `.mfa_env` 主进程内本地加载（`alt_aligners` / `subtitle_processor`）。
+> 命令行只需 `mfa_env` 中已安装 `qwen-asr`（见 `requirements.txt`）；未安装时会在
+> 开始识别前明确报错。视频/非 WAV 输入仍需要可用的 ffmpeg。
 
 ### 2.8 词典管理（`dict-import` / `dict-list` / `dict-export` / `dict-edit`）
 
@@ -514,10 +519,10 @@ python app.py cmd settings-set --set hf_hub_offline=true --set download_mirror=f
 字段一一对应）。
 
 > 命令行下 `settings-set` **不会**像网页版那样自动尝试重启正在运行的
-> Qwen3-ASR / NeMo Forced Aligner 微服务——那两个是独立进程，命令行这次
-> 调用和它们没有进程间关联。需要让 `HF_HUB_OFFLINE`/`HF_ENDPOINT` 之类
-> 设置对已运行的微服务生效，请用网页设置页保存（会自动重启），或手动
-> 重启对应服务。
+> WhisperX / NeMo / Qwen3-TTS 微服务——它们是独立进程，与本次 CLI 调用无关联。
+> Qwen3-ASR/FA 已在主进程内：下次 CLI 新进程会读到新设置；若网页主服务仍在跑，
+> 需重启主服务或走网页设置页的保存/重启逻辑。`HF_HUB_OFFLINE`/`HF_ENDPOINT` 等
+> 对已运行微服务生效时，请网页保存（可触发重启）或手动重启对应服务。
 
 ---
 
@@ -592,7 +597,7 @@ HTTP 状态码：`200` 成功；`422` 业务失败（`success: false` 但请求�
 curl 示例：
 
 ```bash
-curl -X POST http://127.0.0.1:5000/api/cmd/exec \
+curl -X POST http://127.0.0.1:5850/api/cmd/exec \
   -H "Content-Type: application/json" \
   -d '{
         "operation": "full",
@@ -675,19 +680,18 @@ A: 说明 `runtime\mfa_env\python.exe` 不存在。命令行模式固定使用 `
 
 **Q: 双击 `启动器.exe` 会不会也进命令行模式？**
 A: 不会。判断依据是 `argv[1] == "cmd"`——双击启动没有命令行参数，
-自然走正常的界面模式（托盘 + 原生窗口 + 三个后端服务）。
+自然走正常的界面模式（托盘 + 原生窗口 + app 与可选的 whisperx/nemo/qwen3tts）。
 
-**Q: 命令行模式下会不会也拉起 qwen3_server.py / nemo_server.py？**
-A: 不会，命令行模式全程只有 `app.py`（`mfa_env`）一个进程，需要哪个微服务
-都得用户自己先启动好（正常双击 `启动器.exe` 的界面模式会自动拉起）。两种
-情况区别一下：
-  - `--aligner-backend qwen3_asr`/`qwen3_aligner`/`nemo_aligner`（`mfa-only`/
-    `full`/`dialogue-batch` 的可选项）：是否需要对应微服务已经在运行、还是
-    按需临时加载模型，以 `pipeline.py`/`alt_aligners.py` 的实现为准。
-  - `asr-subtitle`：**固定**依赖 `qwen3_server.py`（无论传不传
-    `--aligner-backend`，这个子命令本身就是靠 HTTP 调用它做识别），没有
-    "本地直接跑不需要额外微服务"这种选项，服务未启动时会在开始识别前就
-    检测到并报错退出。
+**Q: 命令行模式下会不会也拉起各微服务？**
+A: 不会。命令行模式全程只有 `app.py`（`mfa_env`）一个进程。需要时请自行先启动
+对应服务，或改用双击启动器的界面模式（会按设置自动拉起）。区分如下：
+  - `--aligner-backend mfa` / `qwen3_asr` / `qwen3_aligner`：在主进程 `.mfa_env` 内处理
+    （Qwen3 系本地加载，需已 `pip install` 相应依赖）。
+  - `--aligner-backend whisperx`：需要 `whisperx_server.py`（`.whisperx_env`，`:5854`）已运行。
+  - `--aligner-backend nemo_aligner`：需要 `nemo_server.py`（`.nemo_env`，`:5852`）已运行。
+  - 对话批处理里的 **Qwen3-TTS** 跟读框：需要 `qwen3tts_server.py`（`:5853`）已运行。
+  - `asr-subtitle`：【2026-08 起】在主进程内调用 Qwen3-ASR，**不**再依赖 `qwen3_server.py`；
+    只需 `mfa_env` 中 `qwen-asr` 可用，以及抽轨所需的 ffmpeg。
 
 **Q: `--json` 输出的结果里，字段一定是 `success`/`error` 吗？**
 A: 是，全部子命令统一走这两个字段判断成功/失败，额外字段因操作而异
